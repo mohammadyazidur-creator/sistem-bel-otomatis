@@ -1,4 +1,5 @@
 """Bel Sekolah Pro - aplikasi desktop (Python, CustomTkinter, pygame)."""
+from collections import deque
 import datetime
 import json
 import math
@@ -7,6 +8,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import wave
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -15,10 +17,9 @@ import customtkinter as ctk
 
 try:
     import pygame
-    pygame.mixer.init()
-    HAS_AUDIO = True
 except Exception:
-    HAS_AUDIO = False
+    pygame = None
+HAS_AUDIO = False
 
 APP_NAME = "BelSekolahPro"
 DATA_DIR = Path.home() / ".bel_sekolah_pro"
@@ -93,6 +94,146 @@ def set_keep_awake(active):
         pass
 
 
+_INSTANCE_MUTEX = None
+_AUDIO_INIT_LOCK = threading.Lock()
+_AUDIO_RETRY_INTERVAL = 15.0
+_AUDIO_NEXT_RETRY = 0.0
+_AUDIO_FAILED_ONCE = False
+
+
+def _append_log_file(text):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+
+
+def _log_audio_event(level, message):
+    now = datetime.datetime.now()
+    line = f"[{now:%Y-%m-%d %H:%M:%S}] [{level}][audio] {message}\n"
+    _append_log_file(line)
+    if level == "ERROR" and sys.stderr:
+        print(line, file=sys.stderr, end="", flush=True)
+
+
+def _init_audio(force=False):
+    """Initialize pygame.mixer safely with lock and retry throttling."""
+    global HAS_AUDIO, _AUDIO_NEXT_RETRY, _AUDIO_FAILED_ONCE
+    if pygame is None:
+        HAS_AUDIO = False
+        return False
+    if not force and time.monotonic() < _AUDIO_NEXT_RETRY:
+        return False
+    with _AUDIO_INIT_LOCK:
+        try:
+            if pygame.mixer.get_init():
+                HAS_AUDIO = True
+                _AUDIO_NEXT_RETRY = 0.0
+                if _AUDIO_FAILED_ONCE:
+                    _AUDIO_FAILED_ONCE = False
+                    _log_audio_event("INFO", "Audio auto-recovery berhasil: pygame.mixer siap digunakan")
+                return True
+        except Exception:
+            pass
+        now_m = time.monotonic()
+        if not force and now_m < _AUDIO_NEXT_RETRY:
+            return False
+        _AUDIO_NEXT_RETRY = now_m + _AUDIO_RETRY_INTERVAL
+        try:
+            pygame.mixer.init()
+            HAS_AUDIO = True
+            _AUDIO_NEXT_RETRY = 0.0
+            if _AUDIO_FAILED_ONCE:
+                _AUDIO_FAILED_ONCE = False
+                _log_audio_event("INFO", "Audio auto-recovery berhasil: pygame.mixer siap digunakan")
+            return True
+        except Exception as e:
+            HAS_AUDIO = False
+            _AUDIO_FAILED_ONCE = True
+            _log_audio_event("ERROR", f"Gagal inisialisasi pygame.mixer: {type(e).__name__}: {e}")
+            return False
+
+
+def acquire_single_instance():
+    """Ensure only one Bel Sekolah Pro process runs at a time on Windows."""
+    global _INSTANCE_MUTEX
+    if _INSTANCE_MUTEX is not None:
+        return True
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.CreateMutexW(None, False, "Local\\BelSekolahPro_SingleInstance_Mutex")
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _INSTANCE_MUTEX = handle
+    except Exception:
+        pass
+    return True
+
+
+def _focus_existing_window():
+    """Bring an already-running Bel Sekolah Pro window to the foreground on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32.FindWindowW.restype = ctypes.c_void_p
+        u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        u32.GetForegroundWindow.restype = ctypes.c_void_p
+        u32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+        u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u32.IsIconic.argtypes = [ctypes.c_void_p]
+        u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+        u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u32.AttachThreadInput.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool]
+        k32.GetCurrentThreadId.restype = ctypes.c_uint32
+
+        hwnd = u32.FindWindowW(None, "Bel Sekolah Professional | bahyudinnor.myr.id")
+        if not hwnd:
+            return
+        u32.ShowWindow(hwnd, 9 if u32.IsIconic(hwnd) else 5)
+        fg = u32.GetForegroundWindow()
+        fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = k32.GetCurrentThreadId()
+        attached = bool(fg_tid and fg_tid != cur_tid and u32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            u32.BringWindowToTop(hwnd)
+            u32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                u32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:
+        pass
+
+
+def release_single_instance():
+    """Release the single-instance Windows mutex handle if held."""
+    global _INSTANCE_MUTEX
+    if _INSTANCE_MUTEX is not None and sys.platform == "win32":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(_INSTANCE_MUTEX)
+        except Exception:
+            pass
+        _INSTANCE_MUTEX = None
+
+
 def default_sounds():
     return {k: "" for k in SOUND_KEYS}
 
@@ -110,6 +251,7 @@ class App(ctk.CTk):
         self.geometry("1100x680")
         self.minsize(980, 600)
         self.configure(fg_color=C["bg"])
+        _init_audio(force=True)
         ensure_default_wavs()
         set_keep_awake(True)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -124,6 +266,8 @@ class App(ctk.CTk):
         self.stop_flag = False
         self.play_stop = threading.Event()
         self.play_thread = None
+        self.play_queue = deque()
+        self.queue_lock = threading.Lock()
         self.audio_lock = threading.Lock()
         self.darurat_active = False
         self.editor_widgets = []
@@ -141,8 +285,6 @@ class App(ctk.CTk):
         self.apply_lock()
         if self.data.get("auto") and sys.platform == "win32":
             self._sync_autostart(True)
-        if "--auto" in sys.argv:
-            self.after(50, self.iconify)
         self.tick()
 
     # ---------- data ----------
@@ -454,7 +596,7 @@ class App(ctk.CTk):
             it = items[k]
             self.tree.insert("", "end", iid=str(k), values=(
                 it["t"], it["n"], it.get("a") or "(Bunyi bawaan)",
-                "x%d" % it["r"] if it["r"] > 1 else "-"))
+                "x%d" % it["r"]))
         self.update_summary()
 
     def on_select(self, _e=None):
@@ -472,7 +614,7 @@ class App(ctk.CTk):
             self.c_rep.select()
         else:
             self.c_rep.deselect()
-        self.set_entry(self.e_rep, str(max(it["r"], 2)))
+        self.set_entry(self.e_rep, str(max(1, it["r"])))
 
     def set_entry(self, e, val):
         was = str(e.cget("state"))
@@ -490,6 +632,14 @@ class App(ctk.CTk):
         if self.tree.selection():
             self.tree.selection_remove(self.tree.selection())
 
+    def _get_repeat(self):
+        if not self.c_rep.get():
+            return 1
+        try:
+            return max(1, min(9, int(self.e_rep.get())))
+        except ValueError:
+            return 1
+
     # ---------- editor actions ----------
     def save_item(self):
         try:
@@ -502,12 +652,7 @@ class App(ctk.CTk):
             return messagebox.showwarning("Keterangan kosong", "Isi keterangan jadwal.")
         a = self.e_audio.get()
         a = "" if a == "(Bunyi bawaan)" else a
-        r = 1
-        if self.c_rep.get():
-            try:
-                r = max(2, min(9, int(self.e_rep.get())))
-            except ValueError:
-                r = 2
+        r = self._get_repeat()
         it = {"t": "%02d:%02d" % (h, m), "n": note, "a": a, "r": r}
         items = self.data["items"][self.sel_day]
         prev_items = [dict(x) for x in items]
@@ -626,22 +771,33 @@ class App(ctk.CTk):
         return None
 
     def _is_playback_active(self):
-        return bool(self.play_thread and self.play_thread.is_alive())
+        with self.queue_lock:
+            return bool(self.play_thread and self.play_thread.is_alive())
+
+    def _append_log(self, text):
+        _append_log_file(text)
 
     def _write_log(self, idx, total, filepath, start_dt, end_dt):
-        try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            line = (f"[{end_dt:%Y-%m-%d %H:%M:%S}] Putaran {idx}/{total} | "
-                    f"File: {os.path.basename(str(filepath))} | "
-                    f"Mulai: {start_dt:%H:%M:%S}.{start_dt.microsecond // 1000:03d} | "
-                    f"Selesai: {end_dt:%H:%M:%S}.{end_dt.microsecond // 1000:03d}\n")
-            with LOG_FILE.open("a", encoding="utf-8") as f:
-                f.write(line)
-        except Exception:
-            pass
+        line = (f"[{end_dt:%Y-%m-%d %H:%M:%S}] Putaran {idx}/{total} | "
+                f"File: {os.path.basename(str(filepath))} | "
+                f"Mulai: {start_dt:%H:%M:%S}.{start_dt.microsecond // 1000:03d} | "
+                f"Selesai: {end_dt:%H:%M:%S}.{end_dt.microsecond // 1000:03d}\n")
+        self._append_log(line)
+
+    def _log_tick_error(self, err):
+        now = datetime.datetime.now()
+        tb = traceback.format_exc().rstrip()
+        msg = f"[{now:%Y-%m-%d %H:%M:%S}] [ERROR][scheduler/tick] {type(err).__name__}: {err}\n{tb}\n"
+        self._append_log(msg)
+        if sys.stderr:
+            print(msg, file=sys.stderr, flush=True)
+
+    def _recover_audio(self, force=False):
+        return _init_audio(force=force)
 
     def _play_single_round(self, target, stop_evt):
         """Play one round of target via Sound (or mixer.music fallback). Returns True if played."""
+        global HAS_AUDIO
         if not HAS_AUDIO:
             return False
         try:
@@ -670,50 +826,90 @@ class App(ctk.CTk):
                     return True
             return True
         except Exception:
+            try:
+                if pygame is not None and not pygame.mixer.get_init():
+                    HAS_AUDIO = False
+            except Exception:
+                HAS_AUDIO = False
             return False
 
-    def play(self, name, repeat=1, allow_partial=False, fallback_wav=None, is_darurat=False):
-        self.stop_all()
-        self.stop_flag = False
-        self.darurat_active = is_darurat
-        stop_evt = threading.Event()
-        self.play_stop = stop_evt
-        default_wav = str(fallback_wav or BELL_WAV)
-        path = self.find_file(name, allow_partial=allow_partial) if name else None
-        repeat = max(1, int(repeat))
-
+    def _start_playback_worker(self, stop_evt):
         def run():
             try:
                 with self.audio_lock:
                     ensure_default_wavs()
-                    for i in range(repeat):
-                        if stop_evt.is_set() or self.stop_flag:
-                            return
-                        start_dt = datetime.datetime.now()
-                        used_path = path or default_wav
-                        played_ok = False
-                        if path:
-                            played_ok = self._play_single_round(path, stop_evt)
-                        if not played_ok and not (stop_evt.is_set() or self.stop_flag):
-                            used_path = default_wav
-                            played_ok = self._play_single_round(default_wav, stop_evt)
-                        if not played_ok and not (stop_evt.is_set() or self.stop_flag):
-                            if stop_evt.wait(0.5):
+                    if not HAS_AUDIO or (pygame is not None and not pygame.mixer.get_init()):
+                        self._recover_audio(force=True)
+                    while True:
+                        with self.queue_lock:
+                            if stop_evt.is_set() or self.stop_flag or not self.play_queue:
+                                if self.play_thread is threading.current_thread():
+                                    self.play_thread = None
                                 return
-                        end_dt = datetime.datetime.now()
-                        self._write_log(i + 1, repeat, used_path, start_dt, end_dt)
-                        if stop_evt.is_set() or self.stop_flag:
-                            return
-                        if i < repeat - 1:
+                            j_name, j_rep, j_part, j_fb, j_dar = self.play_queue.popleft()
+                            self.darurat_active = j_dar
+                        j_path = self.find_file(j_name, allow_partial=j_part) if j_name else None
+                        for i in range(j_rep):
+                            if stop_evt.is_set() or self.stop_flag:
+                                return
+                            start_dt = datetime.datetime.now()
+                            used_path = j_path or j_fb
+                            played_ok = False
+                            if j_path:
+                                played_ok = self._play_single_round(j_path, stop_evt)
+                            if not played_ok and not (stop_evt.is_set() or self.stop_flag):
+                                used_path = j_fb
+                                played_ok = self._play_single_round(j_fb, stop_evt)
+                            if not played_ok and not (stop_evt.is_set() or self.stop_flag):
+                                if stop_evt.wait(0.5):
+                                    return
+                            end_dt = datetime.datetime.now()
+                            self._write_log(i + 1, j_rep, used_path, start_dt, end_dt)
+                            if stop_evt.is_set() or self.stop_flag:
+                                return
+                            if i < j_rep - 1:
+                                if stop_evt.wait(0.8) or self.stop_flag:
+                                    return
+                        with self.queue_lock:
+                            has_more = bool(self.play_queue) and not (stop_evt.is_set() or self.stop_flag)
+                        if has_more:
                             if stop_evt.wait(0.8) or self.stop_flag:
                                 return
             finally:
-                if self.play_stop is stop_evt:
-                    self.darurat_active = False
+                with self.queue_lock:
+                    if self.play_stop is stop_evt:
+                        self.darurat_active = False
+                    if self.play_thread is threading.current_thread():
+                        self.play_thread = None
 
         t = threading.Thread(target=run, daemon=True)
         self.play_thread = t
         t.start()
+
+    def play(self, name, repeat=1, allow_partial=False, fallback_wav=None, is_darurat=False, queue=False):
+        default_wav = str(fallback_wav or BELL_WAV)
+        job = (name, max(1, int(repeat)), bool(allow_partial), default_wav, bool(is_darurat))
+        if not queue:
+            self.stop_all()
+            with self.queue_lock:
+                self.stop_flag = False
+                self.darurat_active = is_darurat
+                stop_evt = threading.Event()
+                self.play_stop = stop_evt
+                self.play_queue.append(job)
+                self._start_playback_worker(stop_evt)
+            return
+
+        with self.queue_lock:
+            if self.play_thread is not None and self.play_thread.is_alive() and not self.play_stop.is_set():
+                self.play_queue.append(job)
+                return
+            self.stop_flag = False
+            self.darurat_active = is_darurat
+            stop_evt = threading.Event()
+            self.play_stop = stop_evt
+            self.play_queue.append(job)
+            self._start_playback_worker(stop_evt)
 
     def play_instant(self, kind):
         custom = self.data.get("sounds", {}).get(kind, "")
@@ -724,12 +920,7 @@ class App(ctk.CTk):
 
     def test_play(self):
         a = self.e_audio.get()
-        r = 1
-        if self.c_rep.get():
-            try:
-                r = max(2, min(9, int(self.e_rep.get())))
-            except ValueError:
-                r = 2
+        r = self._get_repeat()
         self.play("" if a == "(Bunyi bawaan)" else a, repeat=r, allow_partial=False, fallback_wav=BELL_WAV)
 
     def toggle_darurat(self):
@@ -740,9 +931,11 @@ class App(ctk.CTk):
         self.play(custom, repeat=3, allow_partial=False, fallback_wav=SIREN_WAV, is_darurat=True)
 
     def stop_all(self):
-        self.stop_flag = True
-        self.darurat_active = False
-        self.play_stop.set()
+        with self.queue_lock:
+            self.stop_flag = True
+            self.darurat_active = False
+            self.play_queue.clear()
+            self.play_stop.set()
         if HAS_AUDIO:
             for fn in (pygame.mixer.stop, pygame.mixer.music.stop):
                 try:
@@ -892,28 +1085,44 @@ class App(ctk.CTk):
             self.destroy()
 
     def tick(self):
-        now = datetime.datetime.now()
-        self.clock.configure(text=now.strftime("%H:%M:%S"))
-        self.dayname.configure(text=DAYS[now.weekday()].upper())
-        today_date = now.date()
-        if today_date != self.played_date:
-            self.played_date = today_date
-            self.played_today.clear()
-        hm = now.strftime("%H:%M")
-        if hm != self.last_min:
-            self.last_min = hm
-            self.update_summary(now)
-        wd = now.weekday()
-        if self.data["enabled"][wd]:
-            for idx, it in enumerate(self.data["items"][wd]):
-                key = (it.get("t"), it.get("n"))
-                if it.get("t") == hm and key not in self.played_today:
-                    if wd != self.sel_day or self.is_in_table(idx, it):
-                        self.played_today.add(key)
-                        self.play(it.get("a", ""), it.get("r", 1), allow_partial=False, fallback_wav=BELL_WAV)
-                        break
-        self.after(1000, self.tick)
+        try:
+            if not HAS_AUDIO:
+                self._recover_audio()
+            now = datetime.datetime.now()
+            self.clock.configure(text=now.strftime("%H:%M:%S"))
+            self.dayname.configure(text=DAYS[now.weekday()].upper())
+            today_date = now.date()
+            if today_date != self.played_date:
+                self.played_date = today_date
+                self.played_today.clear()
+            hm = now.strftime("%H:%M")
+            if hm != self.last_min:
+                self.last_min = hm
+                self.update_summary(now)
+            wd = now.weekday()
+            if self.data["enabled"][wd]:
+                for idx, it in enumerate(self.data["items"][wd]):
+                    key = (it.get("t"), it.get("n"))
+                    if it.get("t") == hm and key not in self.played_today:
+                        if wd != self.sel_day or self.is_in_table(idx, it):
+                            self.play(it.get("a", ""), it.get("r", 1), allow_partial=False, fallback_wav=BELL_WAV, queue=True)
+                            self.played_today.add(key)
+        except Exception as e:
+            self._log_tick_error(e)
+        finally:
+            try:
+                self.after(1000, self.tick)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    if not acquire_single_instance():
+        _focus_existing_window()
+        if sys.stdout:
+            print("Bel Sekolah Pro sudah berjalan.", flush=True)
+        sys.exit(0)
+    try:
+        App().mainloop()
+    finally:
+        release_single_instance()
