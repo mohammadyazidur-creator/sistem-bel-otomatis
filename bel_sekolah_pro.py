@@ -37,37 +37,7 @@ LEGACY_SEED = {
 }
 DAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 AUDIO_EXT = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
-PRESETS = {
-    "Senin (Upacara)": [
-        ("07:00", "Upacara Bendera"),
-        ("07:45", "Jam Pelajaran 1"),
-        ("09:15", "Istirahat 1"),
-        ("09:30", "Masuk Kembali"),
-        ("11:45", "Istirahat 2"),
-        ("12:15", "Masuk Kembali"),
-        ("14:00", "Bel Pulang"),
-    ],
-    "Selasa-Kamis (Normal)": [
-        ("07:00", "Bel Masuk"),
-        ("09:30", "Istirahat 1"),
-        ("09:45", "Masuk Kembali"),
-        ("12:00", "Istirahat 2"),
-        ("12:30", "Masuk Kembali"),
-        ("14:00", "Bel Pulang"),
-    ],
-    "Jumat (Pendek)": [
-        ("07:00", "Bel Masuk"),
-        ("09:00", "Istirahat"),
-        ("09:15", "Masuk Kembali"),
-        ("11:30", "Bel Pulang"),
-    ],
-    "Sabtu (Ekskul)": [
-        ("07:00", "Bel Masuk"),
-        ("09:00", "Istirahat"),
-        ("09:15", "Masuk Kembali"),
-        ("12:00", "Bel Pulang"),
-    ],
-}
+PRESETS = {}
 
 
 C = dict(bg="#150a33", panel="#1d1046", panel2="#241457", line="#3b2a85",
@@ -828,7 +798,7 @@ class App(ctk.CTk):
     def delete_custom_preset(self, name):
         custom = self.data.get("presets", {})
         if name not in custom:
-            messagebox.showinfo("Preset", "Preset bawaan belum diubah dan tidak dapat dihapus.")
+            messagebox.showinfo("Preset", "Preset tidak ditemukan.")
             return False
         prev_presets = {k: [dict(x) for x in v] for k, v in custom.items()}
         del custom[name]
@@ -840,25 +810,20 @@ class App(ctk.CTk):
     def open_preset_dialog(self):
         dlg = ctk.CTkToplevel(self)
         dlg.title("Preset Jadwal Hari")
-        dlg.geometry("640x565")
+        dlg.geometry("640x415")
         dlg.resizable(False, False)
         dlg.configure(fg_color=C["bg"])
         dlg.transient(self)
         dlg.grab_set()
 
-        default_map = {0: "Senin (Upacara)", 4: "Jumat (Pendek)", 5: "Sabtu (Ekskul)", 6: "Sabtu (Ekskul)"}
-        init_preset = default_map.get(self.sel_day, "Selasa-Kamis (Normal)")
-        names = list(self._all_presets())
-        if init_preset not in names:
-            init_preset = names[0]
-
+        names = list(self._all_presets()) or ["(Belum ada preset)"]
         sel_row = {"idx": None}
 
         top = ctk.CTkFrame(dlg, fg_color="transparent")
         top.pack(fill="x", padx=16, pady=(12, 6))
-        ctk.CTkLabel(top, text="Pilih Preset:", width=95, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
+        ctk.CTkLabel(top, text="Pilih Preset:", width=90, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
         cb_preset = ctk.CTkComboBox(top, values=names, width=250, fg_color=C["panel2"], state="readonly")
-        cb_preset.set(init_preset)
+        cb_preset.set(names[0])
         cb_preset.pack(side="left", padx=(4, 6))
 
         tbl_wrap = ctk.CTkFrame(dlg, fg_color=C["panel"], height=160)
@@ -929,7 +894,10 @@ class App(ctk.CTk):
         refresh_ptree()
 
         def on_save_row():
-            if self.upsert_preset_item(cb_preset.get(), p_hh.get(), p_mm.get(), p_note.get(),
+            cur = cb_preset.get()
+            if cur not in self._all_presets():
+                return messagebox.showinfo("Preset", "Buat preset baru dulu dengan tombol 'Preset Baru'.", parent=dlg)
+            if self.upsert_preset_item(cur, p_hh.get(), p_mm.get(), p_note.get(),
                                        p_aud.get(), p_rep.get(), sel_row["idx"]):
                 refresh_ptree()
 
@@ -943,7 +911,6 @@ class App(ctk.CTk):
         ed_btns.pack(fill="x", padx=16, pady=(0, 6))
         self.mkbtn(ed_btns, "Tambah / Simpan Jadwal Preset", on_save_row, C["green"], height=28, width=210).pack(side="left")
         self.mkbtn(ed_btns, "Hapus Baris", on_del_row, C["red"], height=28, width=100).pack(side="left", padx=6)
-        self.mkbtn(ed_btns, "Baru", clear_item_form, C["mute"], height=28, width=70).pack(side="left")
 
         def on_new_preset():
             pname = simpledialog.askstring("Preset Baru", "Nama preset baru:", parent=dlg)
@@ -956,73 +923,43 @@ class App(ctk.CTk):
         def on_del_preset():
             cur = cb_preset.get()
             if cur not in self.data.get("presets", {}):
-                return messagebox.showinfo("Preset", "Preset bawaan belum diubah dan tidak dapat dihapus.", parent=dlg)
-            msg = f"Kembalikan '{cur}' ke bawaan?" if cur in PRESETS else f"Hapus preset '{cur}'?"
-            if not messagebox.askyesno("Preset", msg, parent=dlg):
+                return messagebox.showinfo("Preset", "Belum ada preset untuk dihapus.", parent=dlg)
+            if not messagebox.askyesno("Hapus Preset", f"Hapus preset '{cur}'?", parent=dlg):
                 return
             if self.delete_custom_preset(cur):
-                new_names = list(self._all_presets())
+                new_names = list(self._all_presets()) or ["(Belum ada preset)"]
                 cb_preset.configure(values=new_names)
-                cb_preset.set(cur if cur in new_names else new_names[0])
+                cb_preset.set(new_names[0])
                 refresh_ptree()
 
-        self.mkbtn(top, "+ Baru", on_new_preset, C["cyan"], height=28, width=70).pack(side="left", padx=(0, 6))
-        self.mkbtn(top, "Hapus / Reset", on_del_preset, C["red"], height=28, width=105).pack(side="left")
+        self.mkbtn(top, "Preset Baru", on_new_preset, C["cyan"], height=28, width=105).pack(side="left", padx=(0, 6))
+        self.mkbtn(top, "Hapus Preset", on_del_preset, C["red"], height=28, width=110).pack(side="left")
 
         aud_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        aud_row.pack(fill="x", padx=16, pady=(4, 4))
-        ctk.CTkLabel(aud_row, text="Timpa Audio:", width=95, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
+        aud_row.pack(fill="x", padx=16, pady=(4, 6))
+        ctk.CTkLabel(aud_row, text="Timpa Audio:", width=90, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
         cb_aud = ctk.CTkComboBox(aud_row, values=["(Sesuai preset / bawaan)"] + list(self.files),
                                  width=360, fg_color=C["panel2"], state="readonly")
         cb_aud.set("(Sesuai preset / bawaan)")
         cb_aud.pack(side="left", padx=4)
 
-        days_box = ctk.CTkFrame(dlg, fg_color=C["panel"], border_width=1, border_color=C["line"])
-        days_box.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(days_box, text="Terapkan ke Hari:", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(4, 2))
-        day_grid = ctk.CTkFrame(days_box, fg_color="transparent")
-        day_grid.pack(fill="x", padx=10, pady=(0, 6))
-        day_vars = []
-        for i, dname in enumerate(DAYS):
-            var = ctk.BooleanVar(value=(i == self.sel_day))
-            ctk.CTkCheckBox(day_grid, text=dname, variable=var, width=90).grid(
-                row=i // 4, column=i % 4, sticky="w", padx=4, pady=2)
-            day_vars.append(var)
-
-        replace_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(dlg, text="Ganti jadwal hari terpilih (hapus centang untuk menggabung)",
-                        variable=replace_var).pack(anchor="w", padx=16, pady=(2, 6))
-
         btns = ctk.CTkFrame(dlg, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=(4, 12))
-
-        def on_save_custom():
-            if not self.data["items"][self.sel_day]:
-                return messagebox.showinfo("Preset", f"Jadwal hari {DAYS[self.sel_day]} masih kosong.", parent=dlg)
-            pname = simpledialog.askstring("Simpan Preset", f"Nama preset dari jadwal {DAYS[self.sel_day]}:", parent=dlg)
-            if pname and self.save_custom_preset(pname):
-                new_names = list(self._all_presets())
-                cb_preset.configure(values=new_names)
-                cb_preset.set(pname.strip())
-                refresh_ptree()
+        btns.pack(fill="x", padx=16, pady=(10, 12))
 
         def on_apply():
-            targets = [i for i, v in enumerate(day_vars) if v.get()]
-            if not targets:
-                return messagebox.showwarning("Preset", "Pilih minimal satu hari tujuan.", parent=dlg)
             pname = cb_preset.get()
-            if replace_var.get():
-                hari_txt = ", ".join(DAYS[i] for i in targets)
-                if not messagebox.askyesno("Terapkan Preset",
-                                           f"Terapkan preset '{pname}' ke hari: {hari_txt}?\nJadwal lama pada hari tersebut akan diganti.",
-                                           parent=dlg):
-                    return
-            if self.apply_preset(pname, targets, cb_aud.get(), replace=replace_var.get()):
+            if pname not in self._all_presets():
+                return messagebox.showwarning("Preset", "Pilih atau buat preset dulu.", parent=dlg)
+            hari = DAYS[self.sel_day]
+            if not messagebox.askyesno("Terapkan Preset",
+                                       f"Terapkan preset '{pname}' ke hari {hari}?\nJadwal lama pada hari {hari} akan diganti.",
+                                       parent=dlg):
+                return
+            if self.apply_preset(pname, [self.sel_day], cb_aud.get(), replace=True):
                 dlg.destroy()
 
-        self.mkbtn(btns, f"Simpan {DAYS[self.sel_day]} jadi Preset", on_save_custom, C["amber"], width=190).pack(side="left")
         self.mkbtn(btns, "Tutup", dlg.destroy, C["red"], width=86).pack(side="right", padx=(6, 0))
-        self.mkbtn(btns, "Terapkan", on_apply, C["green"], width=100).pack(side="right")
+        self.mkbtn(btns, f"Terapkan ke {DAYS[self.sel_day]}", on_apply, C["green"], width=150).pack(side="right")
 
     def apply_day_to_all(self):
         src = [dict(x) for x in self.data["items"][self.sel_day]]
