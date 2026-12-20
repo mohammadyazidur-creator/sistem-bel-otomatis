@@ -26,24 +26,26 @@ DATA_DIR = Path.home() / ".bel_sekolah_pro"
 DATA_FILE = DATA_DIR / "data.json"
 LOG_FILE = DATA_DIR / "log.txt"
 BELL_WAV = DATA_DIR / "bell.wav"
+BREAK_WAV = DATA_DIR / "break.wav"
+RETURN_WAV = DATA_DIR / "return.wav"
 SIREN_WAV = DATA_DIR / "siren.wav"
 DATA_VERSION = 2
-SOUND_KEYS = ("Masuk", "Istirahat", "Pulang", "Darurat")
+SOUND_KEYS = ("Masuk", "Istirahat", "MBG", "Pulang", "Darurat")
 LEGACY_SEED = {
     ("07:00", "Bel Masuk", "Masuk"),
     ("09:30", "Istirahat", "Istirahat"),
     ("10:00", "Masuk Kembali", "Masuk"),
     ("12:30", "Bel Pulang", "Pulang"),
 }
+PRESET_NAME_MAX = 40
 DAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 AUDIO_EXT = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
-PRESETS = {}
 
 
-C = dict(bg="#150a33", panel="#1d1046", panel2="#241457", line="#3b2a85",
-         tab="#4d34a3", tab_on="#7a55d8", cyan="#4fd3f7", amber="#ffb81f",
-         pink="#ff4fd1", red="#f2655a", green="#2fe38a", text="#e9e4ff",
-         mute="#8c80c4")
+C = dict(bg="#f0f4f8", panel="#ffffff", panel2="#e8f0fe", line="#d0e0f0",
+         tab="#e8f0fe", tab_on="#3b82f6", cyan="#3b82f6", amber="#f59e0b",
+         pink="#ec4899", red="#ef4444", green="#10b981", text="#1e293b",
+         mute="#64748b")
 
 
 def _write_wav(path, samples, rate=22050):
@@ -57,7 +59,7 @@ def _write_wav(path, samples, rate=22050):
 
 
 def ensure_default_wavs():
-    """Create default bell.wav and siren.wav if missing."""
+    """Create default bell.wav, break.wav, return.wav and siren.wav if missing."""
     rate = 22050
     if not BELL_WAV.exists() or BELL_WAV.stat().st_size == 0:
         samples = []
@@ -69,6 +71,26 @@ def ensure_default_wavs():
                 val = 0.55 * env * math.sin(2 * math.pi * freq * t)
                 samples.append(max(-32767, min(32767, int(val * 32767))))
         _write_wav(BELL_WAV, samples, rate)
+    if not BREAK_WAV.exists() or BREAK_WAV.stat().st_size == 0:
+        samples = []
+        for freq, dur in ((600, 0.4), (500, 0.4), (600, 0.6)):
+            n = int(rate * dur)
+            for i in range(n):
+                t = i / rate
+                env = min(1.0, t / 0.015) * math.exp(-3.0 * t)
+                val = 0.5 * env * math.sin(2 * math.pi * freq * t)
+                samples.append(max(-32767, min(32767, int(val * 32767))))
+        _write_wav(BREAK_WAV, samples, rate)
+    if not RETURN_WAV.exists() or RETURN_WAV.stat().st_size == 0:
+        samples = []
+        for freq, dur in ((1000, 0.25), (1200, 0.25), (1000, 0.4)):
+            n = int(rate * dur)
+            for i in range(n):
+                t = i / rate
+                env = min(1.0, t / 0.015) * math.exp(-3.5 * t)
+                val = 0.5 * env * math.sin(2 * math.pi * freq * t)
+                samples.append(max(-32767, min(32767, int(val * 32767))))
+        _write_wav(RETURN_WAV, samples, rate)
     if not SIREN_WAV.exists() or SIREN_WAV.stat().st_size == 0:
         dur = 1.2
         n = int(rate * dur)
@@ -241,23 +263,22 @@ def default_sounds():
 
 def default_data():
     return {"version": DATA_VERSION, "enabled": [1] * 7, "items": [[] for _ in range(7)],
-            "folder": "", "auto": False, "sounds": default_sounds()}
+            "folder": "", "auto": False, "sounds": default_sounds(), "presets": {}}
 
 
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        ctk.set_appearance_mode("dark")
-        self.title("Bel Sekolah Professional | bahyudinnor.myr.id")
-        self.geometry("1100x680")
-        self.minsize(980, 600)
+        ctk.set_appearance_mode("light")
+        self.title("Bel Sekolah Pro")
+        self.geometry("1200x750")
+        self.minsize(1100, 650)
         self.configure(fg_color=C["bg"])
         _init_audio(force=True)
         ensure_default_wavs()
         set_keep_awake(True)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.files = {}
-        self.locked = False
         now = datetime.datetime.now()
         self.sel_day = now.weekday()
         self.sel_idx = None
@@ -283,7 +304,6 @@ class App(ctk.CTk):
         self.scan_folder()
         self.refresh_days()
         self.refresh_table()
-        self.apply_lock()
         if self.data.get("auto") and sys.platform == "win32":
             self._sync_autostart(True)
         self.tick()
@@ -298,6 +318,30 @@ class App(ctk.CTk):
             for it in day if isinstance(it, dict) and "t" in it and "n" in it
         ]
 
+    def _normalize_sounds(self, raw):
+        raw = raw if isinstance(raw, dict) else {}
+        return {k: str(raw.get(k, "") or "") for k in SOUND_KEYS}
+
+    def _normalize_presets(self, raw):
+        out = {}
+        if not isinstance(raw, dict):
+            return out
+        for name, p in raw.items():
+            if not (isinstance(p, dict) and isinstance(p.get("items"), list)
+                    and len(p["items"]) == 7 and isinstance(p.get("enabled"), list)
+                    and len(p["enabled"]) == 7):
+                continue
+            name = " ".join(str(name).split())[:PRESET_NAME_MAX]
+            if not name:
+                continue
+            out[name] = {
+                "items": [self._normalize_items(day) for day in p["items"]],
+                "enabled": [1 if e else 0 for e in p["enabled"]],
+                "sounds": self._normalize_sounds(p.get("sounds")),
+                "saved": str(p.get("saved", "")),
+            }
+        return out
+
     def normalize_data(self, d):
         if not (isinstance(d, dict)
                 and isinstance(d.get("items"), list) and len(d["items"]) == 7
@@ -310,11 +354,7 @@ class App(ctk.CTk):
         base["enabled"] = [1 if e else 0 for e in base["enabled"]]
         raw_sounds = d.get("sounds") if isinstance(d.get("sounds"), dict) else {}
         base["sounds"] = {k: str(raw_sounds.get(k, "") or "") for k in SOUND_KEYS}
-        if isinstance(d.get("presets"), dict):
-            base["presets"] = {
-                str(k): self._normalize_items(v)
-                for k, v in d["presets"].items() if isinstance(k, str) and k.strip()
-            }
+        base["presets"] = self._normalize_presets(d.get("presets"))
         return base
 
     def load(self):
@@ -351,53 +391,25 @@ class App(ctk.CTk):
     # ---------- UI ----------
     def build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 8))
-        head.grid_columnconfigure(1, weight=1)
-        left = ctk.CTkFrame(head, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(left, text="BEL SEKOLAH PRO", font=("Segoe UI", 30, "bold"),
-                     text_color=C["cyan"]).pack(anchor="w")
-        self.status = ctk.CTkLabel(left, text="", font=("Segoe UI", 12, "bold"))
-        self.status.pack(anchor="w")
-        mid = ctk.CTkFrame(head, fg_color="transparent")
-        mid.grid(row=0, column=1)
-        self.clock = ctk.CTkLabel(mid, text="--:--:--", font=("Consolas", 44, "bold"),
-                                  text_color=C["cyan"])
-        self.clock.pack()
-        self.dayname = ctk.CTkLabel(mid, text="", font=("Segoe UI", 15, "bold"),
-                                    text_color=C["amber"])
-        self.dayname.pack()
-        right = ctk.CTkFrame(head, fg_color="transparent")
-        right.grid(row=0, column=2, sticky="e")
-        self.mkbtn(right, "INFO", self.show_info, C["cyan"]).pack(side="left", padx=3)
-        self.lock_btn = self.mkbtn(right, "BUKA KUNCI", self.toggle_lock, C["red"])
-        self.lock_btn.pack(side="left", padx=3)
+        self.grid_rowconfigure(0, weight=1)
 
         body = ctk.CTkFrame(self, fg_color="transparent")
-        body.grid(row=1, column=0, sticky="nsew", padx=20)
+        body.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
+        body.grid_rowconfigure(1, weight=0)
         self.build_left(body)
-        self.build_center(body)
-        self.build_editor(body)
-
-        foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.grid(row=2, column=0, sticky="ew", padx=20, pady=6)
-        ctk.CTkLabel(foot, text="© 2026 Bahyudin Nor, S.Pd.I | Professional School Bell System",
-                     font=("Segoe UI", 10), text_color=C["mute"]).pack(side="left")
-        ctk.CTkLabel(foot, text="Support Developer", font=("Segoe UI", 10, "bold"),
-                     text_color=C["cyan"]).pack(side="right")
+        self.build_center_and_editor(body)
 
     def mkbtn(self, parent, text, cmd, color, solid=False, height=32, **kw):
-        return ctk.CTkButton(parent, text=text, command=cmd, corner_radius=3, height=height,
-                             fg_color=color if solid else "transparent",
-                             hover_color="#3a2a80" if not solid else color,
-                             text_color="white" if solid else color,
-                             border_width=0 if solid else 1, border_color=color,
-                             font=("Segoe UI", 12, "bold" if solid else "normal"), **kw)
+        if solid:
+            return ctk.CTkButton(parent, text=text, command=cmd, corner_radius=8, height=height,
+                                 fg_color=color, hover_color=color, text_color="white",
+                                 font=("Segoe UI", 12, "bold"), **kw)
+        return ctk.CTkButton(parent, text=text, command=cmd, corner_radius=8, height=height,
+                             fg_color="transparent", hover_color=color, text_color=color,
+                             border_width=1, border_color=color,
+                             font=("Segoe UI", 12, "bold"), **kw)
 
     def group(self, parent, title):
         f = ctk.CTkFrame(parent, fg_color="transparent", border_width=1,
@@ -408,166 +420,240 @@ class App(ctk.CTk):
         return f
 
     def build_left(self, body):
-        col = ctk.CTkFrame(body, fg_color="transparent", width=190)
-        col.grid(row=0, column=0, sticky="ns", padx=(0, 14))
-        g1 = self.group(col, "1. Folder Audio")
-        self.folder_lbl = ctk.CTkLabel(g1, text="", fg_color=C["tab_on"], corner_radius=2,
-                                       height=26, anchor="w", font=("Segoe UI", 11))
-        self.folder_lbl.pack(fill="x", padx=10, pady=(0, 6))
-        self.b_pick = ctk.CTkButton(g1, text="Pilih Folder", command=self.pick_folder,
-                                    fg_color=C["panel2"], border_width=1, border_color=C["line"],
-                                    corner_radius=3, text_color="#a79bdc")
-        self.b_pick.pack(fill="x", padx=10, pady=(0, 6))
-        self.b_refresh = ctk.CTkButton(g1, text="Refresh List", command=self.scan_folder,
-                                       fg_color=C["panel2"], border_width=1, border_color=C["line"],
-                                       corner_radius=3, text_color="#a79bdc")
-        self.b_refresh.pack(fill="x", padx=10, pady=(0, 10))
-        g2 = self.group(col, "2. Sistem")
-        self.auto_sw = ctk.CTkSwitch(g2, text="Auto Start PC", command=self.toggle_auto,
-                                     progress_color="#1b8f5a", text_color=C["mute"])
-        self.auto_sw.pack(anchor="w", padx=10, pady=(0, 10))
+        col = ctk.CTkFrame(body, fg_color=C["panel"], width=240, corner_radius=12)
+        col.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 14))
+        col.grid_propagate(False)
+
+        # Header with bell icon and title
+        header = ctk.CTkFrame(col, fg_color="transparent")
+        header.pack(fill="x", padx=16, pady=(20, 10))
+        ctk.CTkLabel(header, text="🔔", font=("Segoe UI", 32)).pack(anchor="w")
+        ctk.CTkLabel(header, text="Bel Sekolah Pro", font=("Segoe UI", 20, "bold"),
+                     text_color=C["tab_on"]).pack(anchor="w", pady=(2, 0))
+        ctk.CTkLabel(header, text="Otomatis • Praktis • Efisien", font=("Segoe UI", 10),
+                     text_color=C["mute"]).pack(anchor="w", pady=(2, 0))
+
+        # Section 1: Folder Audio
+        g1 = ctk.CTkFrame(col, fg_color="transparent")
+        g1.pack(fill="x", padx=16, pady=(20, 0))
+        ctk.CTkLabel(g1, text="1. Folder Audio", font=("Segoe UI", 12, "bold"),
+                     text_color=C["text"]).pack(anchor="w", pady=(0, 8))
+        folder_row = ctk.CTkFrame(g1, fg_color=C["panel2"], corner_radius=8)
+        folder_row.pack(fill="x", pady=(0, 8))
+        self.folder_lbl = ctk.CTkLabel(folder_row, text="", fg_color="transparent",
+                                       height=32, anchor="w", font=("Segoe UI", 11),
+                                       text_color=C["text"])
+        self.folder_lbl.pack(side="left", fill="x", expand=True, padx=12)
+        ctk.CTkButton(folder_row, text="⋯", width=40, command=self.pick_folder,
+                      fg_color=C["tab_on"], hover_color="#2563eb", corner_radius=8,
+                      text_color="white", font=("Segoe UI", 14, "bold")).pack(side="right", padx=(8, 12), pady=8)
+        btn_row = ctk.CTkFrame(g1, fg_color="transparent")
+        btn_row.pack(fill="x")
+        self.b_pick = ctk.CTkButton(btn_row, text="Pilih Folder", command=self.pick_folder,
+                                    fg_color=C["tab_on"], hover_color="#2563eb", corner_radius=8,
+                                    text_color="white", height=32)
+        self.b_pick.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.b_refresh = ctk.CTkButton(btn_row, text="↻", command=self.scan_folder,
+                                       fg_color=C["mute"], hover_color="#475569", corner_radius=8,
+                                       text_color="white", width=40, height=32, font=("Segoe UI", 14, "bold"))
+        self.b_refresh.pack(side="right")
+
+        # Section 2: Auto
+        g2 = ctk.CTkFrame(col, fg_color="transparent")
+        g2.pack(fill="x", padx=16, pady=(20, 0))
+        ctk.CTkLabel(g2, text="Auto", font=("Segoe UI", 12, "bold"),
+                     text_color=C["text"]).pack(anchor="w", pady=(0, 8))
+        auto_row = ctk.CTkFrame(g2, fg_color="transparent")
+        auto_row.pack(fill="x")
+        self.auto_sw = ctk.CTkSwitch(auto_row, text="", width=50, command=self.toggle_auto)
+        self.auto_sw.pack(side="left", padx=(0, 8))
         if self.data.get("auto"):
             self.auto_sw.select()
-        g3 = self.group(col, "3. Putar Instan")
-        ctk.CTkLabel(g3, text="Putar Instan:", font=("Segoe UI", 11)).pack(anchor="w", padx=10)
-        for k in ("Masuk", "Istirahat", "Pulang"):
-            self.mkbtn(g3, "🔔  " + k, lambda k=k: self.play_instant(k), C["cyan"]).pack(
-                fill="x", padx=10, pady=(4, 0))
-        self.b_sounds = self.mkbtn(g3, "Atur Suara", self.open_sound_dialog, C["amber"])
-        self.b_sounds.pack(fill="x", padx=10, pady=(8, 10))
-        self.mkbtn(col, "🔔  DARURAT", self.toggle_darurat, C["red"], solid=True, height=38).pack(
-            side="bottom", fill="x")
+        self.b_sounds = ctk.CTkButton(auto_row, text="⚙ Pengaturan Suara", command=self.open_sound_dialog,
+                                     fg_color=C["mute"], hover_color="#475569", corner_radius=8,
+                                     text_color="white", height=32)
+        self.b_sounds.pack(side="left", fill="x", expand=True)
 
-    def build_center(self, body):
+        # Emergency Bell Button
+        self.mkbtn(col, "🔔 BEL DARURAT", self.toggle_darurat, C["red"], solid=True, height=42).pack(
+            side="bottom", fill="x", padx=16, pady=(20, 20))
+
+    def build_center_and_editor(self, body):
+        # Center column with schedule table
         col = ctk.CTkFrame(body, fg_color="transparent")
         col.grid(row=0, column=1, sticky="nsew")
         col.grid_columnconfigure(0, weight=1)
         col.grid_rowconfigure(1, weight=1)
-        tabs = ctk.CTkFrame(col, fg_color=C["tab"], corner_radius=0)
-        tabs.grid(row=0, column=0, sticky="ew")
+
+        # Top bar with schedule info and date
+        top_bar = ctk.CTkFrame(col, fg_color="transparent")
+        top_bar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        info_row = ctk.CTkFrame(top_bar, fg_color="transparent")
+        info_row.pack(fill="x")
+        ctk.CTkLabel(info_row, text="🕐", font=("Segoe UI", 16)).pack(side="left", padx=(0, 6))
+        self.summary_lbl = ctk.CTkLabel(info_row, text="Jadwal hari ini | Berikutnya: -",
+                                        font=("Segoe UI", 12, "bold"), text_color=C["tab_on"])
+        self.summary_lbl.pack(side="left")
+        btn_row = ctk.CTkFrame(info_row, fg_color="transparent")
+        btn_row.pack(side="right")
+        self.b_apply_all = self.mkbtn(btn_row, "Set Semua",
+                                      self.apply_day_to_all, C["amber"], solid=True, height=32, width=100)
+        self.b_apply_all.pack(side="left")
+        self.b_preset = self.mkbtn(btn_row, "📋 Preset", self.open_preset_dialog,
+                                   C["cyan"], solid=True, height=32, width=100)
+        self.b_preset.pack(side="left", padx=(8, 0))
+        date_row = ctk.CTkFrame(top_bar, fg_color="transparent")
+        date_row.pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(date_row, text="📅", font=("Segoe UI", 16)).pack(side="left", padx=(0, 6))
+        self.date_lbl = ctk.CTkLabel(date_row, text="", font=("Segoe UI", 12),
+                                     text_color=C["text"])
+        self.date_lbl.pack(side="left")
+
+        # Day selection with toggles
+        days_frame = ctk.CTkFrame(col, fg_color="transparent")
+        days_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
+        days_frame.grid_columnconfigure(0, weight=1)
+        days_frame.grid_rowconfigure(1, weight=1)
+
+        # Day buttons row
+        day_btn_row = ctk.CTkFrame(days_frame, fg_color="transparent")
+        day_btn_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         self.day_btns, self.day_sw = [], []
         for i, name in enumerate(DAYS):
-            tabs.grid_columnconfigure(i, weight=1, uniform="d")
-            b = ctk.CTkButton(tabs, text=name, corner_radius=0, fg_color=C["tab"],
-                              hover_color=C["tab_on"], height=30,
-                              command=lambda i=i: self.select_day(i))
-            b.grid(row=0, column=i, sticky="ew")
-            s = ctk.CTkSwitch(tabs, text="", width=44, progress_color="#1b8f5a",
-                              command=lambda i=i: self.toggle_day(i))
-            s.grid(row=1, column=i, pady=(2, 6))
+            day_btn_row.grid_columnconfigure(i, weight=1, uniform="d")
+            day_col = ctk.CTkFrame(day_btn_row, fg_color="transparent")
+            day_col.grid(row=0, column=i, sticky="ew", padx=2)
+            b = ctk.CTkButton(day_col, text=name, corner_radius=8, fg_color=C["tab"],
+                              hover_color=C["tab_on"], height=36,
+                              command=lambda i=i: self.select_day(i),
+                              font=("Segoe UI", 11, "bold"))
+            b.pack(fill="x", pady=(0, 4))
+            s = ctk.CTkSwitch(day_col, text="", width=40, command=lambda i=i: self.toggle_day(i))
+            s.pack()
             self.day_btns.append(b)
             self.day_sw.append(s)
-        wrap = ctk.CTkFrame(col, fg_color=C["panel"], corner_radius=0)
+
+        # Schedule table
+        wrap = ctk.CTkFrame(days_frame, fg_color=C["panel"], corner_radius=12)
         wrap.grid(row=1, column=0, sticky="nsew")
         wrap.grid_columnconfigure(0, weight=1)
         wrap.grid_rowconfigure(0, weight=1)
         st = ttk.Style()
         st.theme_use("clam")
         st.configure("Treeview", background=C["panel"], fieldbackground=C["panel"],
-                     foreground=C["text"], rowheight=30, borderwidth=0, font=("Segoe UI", 11))
-        st.configure("Treeview.Heading", background=C["panel"], foreground="#b9aef0",
-                     relief="flat", font=("Segoe UI", 11))
-        st.map("Treeview", background=[("selected", "#3a2790")], foreground=[("selected", "white")])
-        st.map("Treeview.Heading", background=[("active", C["panel"])])
-        self.tree = ttk.Treeview(wrap, columns=("t", "n", "a", "r"), show="headings",
+                     foreground=C["text"], rowheight=40, borderwidth=0, font=("Segoe UI", 11))
+        st.configure("Treeview.Heading", background=C["panel2"], foreground=C["text"],
+                     relief="flat", font=("Segoe UI", 11, "bold"))
+        st.map("Treeview", background=[("selected", C["tab_on"])], foreground=[("selected", "white")])
+        st.map("Treeview.Heading", background=[("active", C["tab_on"])])
+        self.tree = ttk.Treeview(wrap, columns=("no", "t", "n", "a", "r"), show="headings",
                                  selectmode="browse")
-        for c, txt, w in (("t", "Jam", 80), ("n", "Keterangan", 260), ("a", "File Audio", 220),
-                          ("r", "Ulang", 70)):
+        for c, txt, w in (("no", "No", 50), ("t", "Waktu", 80), ("n", "Keterangan", 250),
+                          ("a", "Audio", 140), ("r", "Ulangi", 70)):
             self.tree.heading(c, text=txt, anchor="w")
             self.tree.column(c, width=w, anchor="w")
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
-        sb.grid(row=0, column=1, sticky="ns")
+        sb.grid(row=0, column=1, sticky="ns", padx=(0, 12), pady=12)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        bar = ctk.CTkFrame(col, fg_color=C["panel2"], corner_radius=0)
-        bar.grid(row=2, column=0, sticky="ew")
-        self.summary_lbl = ctk.CTkLabel(bar, text="Jadwal hari ini: 0 waktu | Berikutnya: -",
-                                        font=("Segoe UI", 11), text_color=C["cyan"], anchor="w")
-        self.summary_lbl.pack(side="left", fill="x", expand=True, padx=10, pady=4)
-        self.b_apply_all = self.mkbtn(bar, f"Set Semua Waktu ({DAYS[self.sel_day]})",
-                                      self.apply_day_to_all, C["amber"], height=26)
-        self.b_apply_all.pack(side="right", padx=(0, 8), pady=4)
-        self.b_preset = self.mkbtn(bar, f"Preset ({DAYS[self.sel_day]})",
-                                   self.open_preset_dialog, C["cyan"], height=26)
-        self.b_preset.pack(side="right", padx=(0, 6), pady=4)
 
-    def build_editor(self, body):
-        col = ctk.CTkFrame(body, fg_color="transparent", border_width=1,
-                           border_color=C["line"], corner_radius=3, width=240)
-        col.grid(row=0, column=2, sticky="ns", padx=(14, 0))
-        ctk.CTkLabel(col, text="4. Editor Jadwal", font=("Segoe UI", 12),
-                     text_color="#b9aef0").pack(anchor="w", padx=10, pady=(8, 4))
-        lab = lambda t: ctk.CTkLabel(col, text=t, font=("Segoe UI", 12, "bold")).pack(
-            anchor="w", padx=10, pady=(4, 2))
-        lab("Waktu (HH:MM)")
-        row = ctk.CTkFrame(col, fg_color="transparent")
-        row.pack(fill="x", padx=10)
-        self.e_hh = ctk.CTkEntry(row, width=70, placeholder_text="07", justify="center",
-                                 fg_color=C["panel2"])
+        # Editor section below
+        editor_col = ctk.CTkFrame(body, fg_color=C["panel"], corner_radius=12)
+        editor_col.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=(12, 0))
+        editor_col.grid_columnconfigure(1, weight=1)
+
+        # Editor header
+        header = ctk.CTkFrame(editor_col, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=5, sticky="ew", padx=16, pady=(12, 8))
+        ctk.CTkLabel(header, text="✏️ Editor Jadwal", font=("Segoe UI", 13, "bold"),
+                     text_color=C["text"]).pack(anchor="w")
+
+        # Time input
+        ctk.CTkLabel(editor_col, text="Waktu", font=("Segoe UI", 10, "bold"),
+                     text_color=C["text"]).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 4))
+        time_row = ctk.CTkFrame(editor_col, fg_color="transparent")
+        time_row.grid(row=2, column=0, padx=16, pady=(0, 8))
+        self.e_hh = ctk.CTkEntry(time_row, width=50, placeholder_text="07", justify="center",
+                                 fg_color=C["panel2"], corner_radius=6, height=32)
         self.e_hh.pack(side="left")
-        ctk.CTkLabel(row, text=" : ").pack(side="left")
-        self.e_mm = ctk.CTkEntry(row, width=70, placeholder_text="00", justify="center",
-                                 fg_color=C["panel2"])
+        ctk.CTkLabel(time_row, text=":", font=("Segoe UI", 12, "bold")).pack(side="left", padx=4)
+        self.e_mm = ctk.CTkEntry(time_row, width=50, placeholder_text="00", justify="center",
+                                 fg_color=C["panel2"], corner_radius=6, height=32)
         self.e_mm.pack(side="left")
-        lab("Keterangan")
-        self.e_note = ctk.CTkEntry(col, fg_color=C["panel2"])
-        self.e_note.pack(fill="x", padx=10)
-        lab("File Audio")
-        self.e_audio = ctk.CTkComboBox(col, values=["(Bunyi bawaan)"], fg_color=C["panel2"],
-                                       state="readonly")
-        self.e_audio.pack(fill="x", padx=10)
-        rep = ctk.CTkFrame(col, fg_color="transparent")
-        rep.pack(fill="x", padx=10, pady=8)
-        self.c_rep = ctk.CTkCheckBox(rep, text="Ulangi?", width=80)
+
+        # Description
+        ctk.CTkLabel(editor_col, text="Keterangan", font=("Segoe UI", 10, "bold"),
+                     text_color=C["text"]).grid(row=1, column=1, sticky="w", padx=16, pady=(0, 4))
+        self.e_note = ctk.CTkEntry(editor_col, fg_color=C["panel2"], corner_radius=6, height=32)
+        self.e_note.grid(row=2, column=1, padx=16, pady=(0, 8), sticky="ew")
+
+        # Audio dropdown
+        ctk.CTkLabel(editor_col, text="Audio", font=("Segoe UI", 10, "bold"),
+                     text_color=C["text"]).grid(row=1, column=2, sticky="w", padx=16, pady=(0, 4))
+        self.e_audio = ctk.CTkComboBox(editor_col, values=["Bel.mp3"], fg_color=C["panel2"],
+                                       corner_radius=6, height=32, state="readonly")
+        self.e_audio.grid(row=2, column=2, padx=16, pady=(0, 8), sticky="ew")
+
+        # Repeat checkbox
+        ctk.CTkLabel(editor_col, text="Ulangi", font=("Segoe UI", 10, "bold"),
+                     text_color=C["text"]).grid(row=1, column=3, sticky="w", padx=16, pady=(0, 4))
+        rep_row = ctk.CTkFrame(editor_col, fg_color="transparent")
+        rep_row.grid(row=2, column=3, padx=16, pady=(0, 8))
+        self.c_rep = ctk.CTkCheckBox(rep_row, text="", corner_radius=6, width=30)
         self.c_rep.pack(side="left")
-        self.e_rep = ctk.CTkEntry(rep, width=50, justify="center", fg_color=C["panel2"])
+        self.e_rep = ctk.CTkEntry(rep_row, width=40, justify="center", fg_color=C["panel2"],
+                                  corner_radius=6, height=32)
         self.e_rep.insert(0, "2")
-        self.e_rep.pack(side="right")
-        self.b_save = self.mkbtn(col, "SIMPAN JADWAL", self.save_item, C["green"])
-        self.b_save.pack(fill="x", padx=10, pady=3)
-        self.b_del = self.mkbtn(col, "HAPUS TERPILIH", self.delete_item, C["red"])
-        self.b_del.pack(fill="x", padx=10, pady=3)
-        self.b_new = self.mkbtn(col, "BARU / KOSONGKAN", self.clear_form, C["mute"])
-        self.b_new.pack(fill="x", padx=10, pady=3)
-        self.mkbtn(col, "TEST PLAY", self.test_play, C["cyan"]).pack(fill="x", padx=10, pady=(8, 3))
-        self.mkbtn(col, "Export Data", self.export, C["pink"], solid=True).pack(
-            fill="x", padx=10, pady=3)
-        self.b_import = self.mkbtn(col, "Import Data", self.import_, C["mute"])
-        self.b_import.pack(fill="x", padx=10, pady=3)
-        self.b_reset = self.mkbtn(col, "Reset Data", self.reset_data, C["red"])
-        self.b_reset.pack(fill="x", padx=10, pady=3)
+        self.e_rep.pack(side="left", padx=(4, 0))
+
+        # Action buttons
+        btn_row = ctk.CTkFrame(editor_col, fg_color="transparent")
+        btn_row.grid(row=2, column=4, padx=16, pady=(0, 8))
+        self.b_save = ctk.CTkButton(btn_row, text="💾", command=self.save_item,
+                                    fg_color=C["tab_on"], hover_color="#2563eb", corner_radius=6,
+                                    text_color="white", width=40, height=32, font=("Segoe UI", 12))
+        self.b_save.pack(side="left", padx=(0, 4))
+        self.b_del = ctk.CTkButton(btn_row, text="🗑️", command=self.delete_item,
+                                   fg_color=C["red"], hover_color="#dc2626", corner_radius=6,
+                                   text_color="white", width=40, height=32, font=("Segoe UI", 12))
+        self.b_del.pack(side="left", padx=(0, 4))
+        self.b_new = ctk.CTkButton(btn_row, text="+", command=self.clear_form,
+                                   fg_color="#93c5fd", hover_color="#60a5fa", corner_radius=6,
+                                   text_color="white", width=40, height=32, font=("Segoe UI", 12))
+        self.b_new.pack(side="left", padx=(0, 4))
+        self.mkbtn(btn_row, "▶️", self.test_play, C["green"], solid=True, width=40, height=32).pack(side="left")
+
+        # Bottom action buttons
+        ctk.CTkLabel(editor_col, text="Aksi Jadwal", font=("Segoe UI", 10, "bold"),
+                     text_color=C["text"]).grid(row=3, column=0, columnspan=5, sticky="w", padx=16, pady=(4, 4))
+        bottom_row = ctk.CTkFrame(editor_col, fg_color="transparent")
+        bottom_row.grid(row=4, column=0, columnspan=5, sticky="ew", padx=16, pady=(0, 12))
+        self.b_import = ctk.CTkButton(bottom_row, text="📤 Import", command=self.import_,
+                                      fg_color=C["mute"], hover_color="#475569", corner_radius=6,
+                                      text_color="white", height=28, font=("Segoe UI", 10))
+        self.b_import.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.mkbtn(bottom_row, "📥 Export", self.export, C["mute"], solid=True, height=28).pack(
+            side="left", fill="x", expand=True, padx=(6, 6))
+        self.b_reset = ctk.CTkButton(bottom_row, text="🔄 Reset", command=self.reset_data,
+                                     fg_color=C["mute"], hover_color="#475569", corner_radius=6,
+                                     text_color="white", height=28, font=("Segoe UI", 10))
+        self.b_reset.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
         self.editor_widgets = [self.e_hh, self.e_mm, self.e_note, self.e_audio, self.c_rep,
                                self.e_rep, self.b_save, self.b_del, self.b_new, self.b_import,
                                self.b_reset, self.b_pick, self.b_refresh, self.b_sounds,
                                self.b_apply_all, self.b_preset, self.auto_sw]
 
-    # ---------- state ----------
-    def toggle_lock(self):
-        self.locked = not self.locked
-        self.apply_lock()
 
-    def apply_lock(self):
-        st = "disabled" if self.locked else "normal"
-        for w in self.editor_widgets + self.day_sw:
-            try:
-                w.configure(state=st)
-            except Exception:
-                pass
-        if not self.locked:
-            self.e_audio.configure(state="readonly")
-        self.lock_btn.configure(text="BUKA KUNCI" if self.locked else "KUNCI")
-        self.status.configure(text="Status: TERKUNCI" if self.locked else "Status: AKTIF",
-                              text_color=C["red"] if self.locked else C["green"])
 
     def refresh_days(self):
         today = datetime.datetime.now().weekday()
         for i, (b, s) in enumerate(zip(self.day_btns, self.day_sw)):
             b.configure(fg_color=C["tab_on"] if i == self.sel_day else C["tab"],
-                        text_color=C["amber"] if i == today else "white")
+                        text_color="white" if i == self.sel_day else C["text"])
             s.select() if self.data["enabled"][i] else s.deselect()
-        self.b_apply_all.configure(text=f"Set Semua Waktu ({DAYS[self.sel_day]})")
-        self.b_preset.configure(text=f"Preset ({DAYS[self.sel_day]})")
+        self.b_apply_all.configure(text=f"Set Semua")
         self.update_summary()
 
     def select_day(self, i):
@@ -595,19 +681,27 @@ class App(ctk.CTk):
             nxt = "(Hari ini nonaktif)"
         else:
             nxt_item = next((it for it in today_items if it.get("t", "") > hm), None)
-            nxt = f"{nxt_item['t']} {nxt_item['n']}" if nxt_item else "-"
-        prefix = "Jadwal hari ini" if self.sel_day == today else f"Jadwal {DAYS[self.sel_day]}"
-        self.summary_lbl.configure(text=f"{prefix}: {len(day_items)} waktu | Berikutnya: {nxt}")
+            nxt = f"{nxt_item['t']}" if nxt_item else "-"
+        self.summary_lbl.configure(text=f"Jadwal hari ini | Berikutnya: {nxt}")
+        date_str = now.strftime("%A, %d %B %Y")
+        month_map = {"January": "Januari", "February": "Februari", "March": "Maret", "April": "April",
+                     "May": "Mei", "June": "Juni", "July": "Juli", "August": "Agustus",
+                     "September": "September", "October": "Oktober", "November": "November",
+                     "December": "Desember", "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu",
+                     "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu", "Sunday": "Minggu"}
+        for en, id in month_map.items():
+            date_str = date_str.replace(en, id)
+        self.date_lbl.configure(text=date_str)
 
     def refresh_table(self):
         self.tree.delete(*self.tree.get_children())
         items = self.data["items"][self.sel_day]
         order = sorted(range(len(items)), key=lambda k: items[k]["t"])
-        for k in order:
+        for idx, k in enumerate(order, 1):
             it = items[k]
+            repeat_txt = "Ya" if it["r"] > 1 else "Tidak"
             self.tree.insert("", "end", iid=str(k), values=(
-                it["t"], it["n"], it.get("a") or "(Bunyi bawaan)",
-                "x%d" % it["r"]))
+                idx, it["t"], it["n"], it.get("a") or "Bel.mp3", repeat_txt))
         self.update_summary()
 
     def on_select(self, _e=None):
@@ -620,7 +714,7 @@ class App(ctk.CTk):
         self.set_entry(self.e_hh, h)
         self.set_entry(self.e_mm, m)
         self.set_entry(self.e_note, it["n"])
-        self.e_audio.set(it.get("a") or "(Bunyi bawaan)")
+        self.e_audio.set(it.get("a") or "Bel.mp3")
         if it["r"] > 1:
             self.c_rep.select()
         else:
@@ -638,7 +732,7 @@ class App(ctk.CTk):
         self.sel_idx = None
         for e in (self.e_hh, self.e_mm, self.e_note):
             self.set_entry(e, "")
-        self.e_audio.set("(Bunyi bawaan)")
+        self.e_audio.set("Bel.mp3")
         self.c_rep.deselect()
         if self.tree.selection():
             self.tree.selection_remove(self.tree.selection())
@@ -662,7 +756,7 @@ class App(ctk.CTk):
         if not note:
             return messagebox.showwarning("Keterangan kosong", "Isi keterangan jadwal.")
         a = self.e_audio.get()
-        a = "" if a == "(Bunyi bawaan)" else a
+        a = "" if a == "Bel.mp3" else a
         r = self._get_repeat()
         it = {"t": "%02d:%02d" % (h, m), "n": note, "a": a, "r": r}
         items = self.data["items"][self.sel_day]
@@ -702,265 +796,6 @@ class App(ctk.CTk):
                 self.refresh_table()
                 messagebox.showerror("Gagal menghapus", str(e))
 
-    def _all_presets(self):
-        all_p = {k: [{"t": t, "n": n, "a": "", "r": 1} for t, n in v] for k, v in PRESETS.items()}
-        for k, v in self.data.get("presets", {}).items():
-            all_p[k] = [dict(it) for it in v]
-        return all_p
-
-    def apply_preset(self, preset_name, target_days, audio_name="", replace=True):
-        presets = self._all_presets()
-        if preset_name not in presets:
-            messagebox.showwarning("Preset", "Preset tidak ditemukan.")
-            return False
-        if not target_days:
-            messagebox.showwarning("Preset", "Pilih minimal satu hari tujuan.")
-            return False
-        src = presets[preset_name]
-        audio = "" if audio_name in ("", "(Sesuai preset / bawaan)") else audio_name
-        prev_items = [[dict(x) for x in day] for day in self.data["items"]]
-        try:
-            for d in target_days:
-                built = [{"t": it["t"], "n": it["n"], "a": audio or it.get("a", ""), "r": max(1, int(it.get("r", 1)))}
-                         for it in src]
-                if replace:
-                    self.data["items"][d] = built
-                else:
-                    existing = {(x["t"], x["n"]) for x in self.data["items"][d]}
-                    for it in built:
-                        if (it["t"], it["n"]) not in existing:
-                            self.data["items"][d].append(it)
-                            existing.add((it["t"], it["n"]))
-                    self.data["items"][d].sort(key=lambda x: x["t"])
-            if not self.save():
-                self.data["items"] = prev_items
-                self.refresh_table()
-                return False
-            self.refresh_table()
-            self.clear_form()
-            return True
-        except Exception as e:
-            self.data["items"] = prev_items
-            self.refresh_table()
-            messagebox.showerror("Gagal menerapkan preset", str(e))
-            return False
-
-    def save_custom_preset(self, name, items=None):
-        name = (name or "").strip()
-        if not name:
-            return False
-        if items is None:
-            src = [dict(x) for x in self.data["items"][self.sel_day]]
-            if not src:
-                messagebox.showinfo("Preset", f"Jadwal hari {DAYS[self.sel_day]} masih kosong.")
-                return False
-        else:
-            src = self._normalize_items(items)
-        prev_presets = {k: [dict(x) for x in v] for k, v in self.data.get("presets", {}).items()}
-        self.data.setdefault("presets", {})[name] = src
-        if not self.save():
-            self.data["presets"] = prev_presets
-            return False
-        return True
-
-    def upsert_preset_item(self, preset_name, hh, mm, note, audio="", repeat=1, sel_idx=None):
-        try:
-            h, m = int(hh), int(mm)
-            assert 0 <= h < 24 and 0 <= m < 60
-        except Exception:
-            messagebox.showwarning("Waktu tidak valid", "Isi jam (0-23) dan menit (0-59).")
-            return False
-        note = (note or "").strip()
-        if not note:
-            messagebox.showwarning("Keterangan kosong", "Isi keterangan jadwal preset.")
-            return False
-        a = "" if audio in ("", "(Bunyi bawaan)") else str(audio)
-        try:
-            r = max(1, min(9, int(repeat)))
-        except ValueError:
-            r = 1
-        items = [dict(x) for x in self._all_presets().get(preset_name, [])]
-        it = {"t": "%02d:%02d" % (h, m), "n": note, "a": a, "r": r}
-        if sel_idx is not None and 0 <= sel_idx < len(items):
-            items[sel_idx] = it
-        else:
-            items.append(it)
-        items.sort(key=lambda x: x["t"])
-        return self.save_custom_preset(preset_name, items)
-
-    def delete_preset_item(self, preset_name, idx):
-        items = [dict(x) for x in self._all_presets().get(preset_name, [])]
-        if idx is None or not (0 <= idx < len(items)):
-            return False
-        items.pop(idx)
-        return self.save_custom_preset(preset_name, items)
-
-    def delete_custom_preset(self, name):
-        custom = self.data.get("presets", {})
-        if name not in custom:
-            messagebox.showinfo("Preset", "Preset tidak ditemukan.")
-            return False
-        prev_presets = {k: [dict(x) for x in v] for k, v in custom.items()}
-        del custom[name]
-        if not self.save():
-            self.data["presets"] = prev_presets
-            return False
-        return True
-
-    def open_preset_dialog(self):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("Preset Jadwal Hari")
-        dlg.geometry("640x415")
-        dlg.resizable(False, False)
-        dlg.configure(fg_color=C["bg"])
-        dlg.transient(self)
-        dlg.grab_set()
-
-        names = list(self._all_presets()) or ["(Belum ada preset)"]
-        sel_row = {"idx": None}
-
-        top = ctk.CTkFrame(dlg, fg_color="transparent")
-        top.pack(fill="x", padx=16, pady=(12, 6))
-        ctk.CTkLabel(top, text="Pilih Preset:", width=90, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
-        cb_preset = ctk.CTkComboBox(top, values=names, width=250, fg_color=C["panel2"], state="readonly")
-        cb_preset.set(names[0])
-        cb_preset.pack(side="left", padx=(4, 6))
-
-        tbl_wrap = ctk.CTkFrame(dlg, fg_color=C["panel"], height=160)
-        tbl_wrap.pack(fill="x", padx=16, pady=4)
-        tbl_wrap.pack_propagate(False)
-        ptree = ttk.Treeview(tbl_wrap, columns=("t", "n", "a", "r"), show="headings", selectmode="browse")
-        for c, txt, w in (("t", "Jam", 70), ("n", "Keterangan", 220), ("a", "File Audio", 180), ("r", "Ulang", 60)):
-            ptree.heading(c, text=txt, anchor="w")
-            ptree.column(c, width=w, anchor="w")
-        ptree.pack(side="left", fill="both", expand=True)
-        psb = ttk.Scrollbar(tbl_wrap, orient="vertical", command=ptree.yview)
-        psb.pack(side="right", fill="y")
-        ptree.configure(yscrollcommand=psb.set)
-
-        ed = ctk.CTkFrame(dlg, fg_color=C["panel2"], border_width=1, border_color=C["line"])
-        ed.pack(fill="x", padx=16, pady=4)
-        p_hh = ctk.CTkEntry(ed, width=42, placeholder_text="07", justify="center", fg_color=C["panel"])
-        p_hh.pack(side="left", padx=(8, 2), pady=6)
-        ctk.CTkLabel(ed, text=":").pack(side="left")
-        p_mm = ctk.CTkEntry(ed, width=42, placeholder_text="00", justify="center", fg_color=C["panel"])
-        p_mm.pack(side="left", padx=(2, 6), pady=6)
-        p_note = ctk.CTkEntry(ed, width=140, placeholder_text="Keterangan", fg_color=C["panel"])
-        p_note.pack(side="left", padx=(0, 6), pady=6)
-        p_aud = ctk.CTkComboBox(ed, values=["(Bunyi bawaan)"] + list(self.files), width=135, fg_color=C["panel"], state="readonly")
-        p_aud.set("(Bunyi bawaan)")
-        p_aud.pack(side="left", padx=(0, 6), pady=6)
-        p_rep = ctk.CTkEntry(ed, width=36, justify="center", fg_color=C["panel"])
-        p_rep.insert(0, "1")
-        p_rep.pack(side="left", padx=(0, 6), pady=6)
-
-        def clear_item_form():
-            sel_row["idx"] = None
-            for e in (p_hh, p_mm, p_note):
-                e.delete(0, "end")
-            p_aud.set("(Bunyi bawaan)")
-            p_rep.delete(0, "end")
-            p_rep.insert(0, "1")
-            if ptree.selection():
-                ptree.selection_remove(ptree.selection())
-
-        def refresh_ptree(_val=None):
-            ptree.delete(*ptree.get_children())
-            items = self._all_presets().get(cb_preset.get(), [])
-            for k, it in enumerate(items):
-                ptree.insert("", "end", iid=str(k), values=(
-                    it["t"], it["n"], it.get("a") or "(Bunyi bawaan)", "x%d" % it.get("r", 1)))
-            clear_item_form()
-
-        def on_ptree_select(_e=None):
-            sel = ptree.selection()
-            if not sel:
-                return
-            idx = int(sel[0])
-            items = self._all_presets().get(cb_preset.get(), [])
-            if idx >= len(items):
-                return
-            sel_row["idx"] = idx
-            it = items[idx]
-            hh, mm = it["t"].split(":")
-            p_hh.delete(0, "end"); p_hh.insert(0, hh)
-            p_mm.delete(0, "end"); p_mm.insert(0, mm)
-            p_note.delete(0, "end"); p_note.insert(0, it["n"])
-            p_aud.set(it.get("a") or "(Bunyi bawaan)")
-            p_rep.delete(0, "end"); p_rep.insert(0, str(max(1, it.get("r", 1))))
-
-        ptree.bind("<<TreeviewSelect>>", on_ptree_select)
-        cb_preset.configure(command=refresh_ptree)
-        refresh_ptree()
-
-        def on_save_row():
-            cur = cb_preset.get()
-            if cur not in self._all_presets():
-                return messagebox.showinfo("Preset", "Buat preset baru dulu dengan tombol 'Preset Baru'.", parent=dlg)
-            if self.upsert_preset_item(cur, p_hh.get(), p_mm.get(), p_note.get(),
-                                       p_aud.get(), p_rep.get(), sel_row["idx"]):
-                refresh_ptree()
-
-        def on_del_row():
-            if sel_row["idx"] is None:
-                return messagebox.showinfo("Preset", "Pilih baris jadwal preset dulu.", parent=dlg)
-            if self.delete_preset_item(cb_preset.get(), sel_row["idx"]):
-                refresh_ptree()
-
-        ed_btns = ctk.CTkFrame(dlg, fg_color="transparent")
-        ed_btns.pack(fill="x", padx=16, pady=(0, 6))
-        self.mkbtn(ed_btns, "Tambah / Simpan Jadwal Preset", on_save_row, C["green"], height=28, width=210).pack(side="left")
-        self.mkbtn(ed_btns, "Hapus Baris", on_del_row, C["red"], height=28, width=100).pack(side="left", padx=6)
-
-        def on_new_preset():
-            pname = simpledialog.askstring("Preset Baru", "Nama preset baru:", parent=dlg)
-            if pname and self.save_custom_preset(pname, []):
-                new_names = list(self._all_presets())
-                cb_preset.configure(values=new_names)
-                cb_preset.set(pname.strip())
-                refresh_ptree()
-
-        def on_del_preset():
-            cur = cb_preset.get()
-            if cur not in self.data.get("presets", {}):
-                return messagebox.showinfo("Preset", "Belum ada preset untuk dihapus.", parent=dlg)
-            if not messagebox.askyesno("Hapus Preset", f"Hapus preset '{cur}'?", parent=dlg):
-                return
-            if self.delete_custom_preset(cur):
-                new_names = list(self._all_presets()) or ["(Belum ada preset)"]
-                cb_preset.configure(values=new_names)
-                cb_preset.set(new_names[0])
-                refresh_ptree()
-
-        self.mkbtn(top, "Preset Baru", on_new_preset, C["cyan"], height=28, width=105).pack(side="left", padx=(0, 6))
-        self.mkbtn(top, "Hapus Preset", on_del_preset, C["red"], height=28, width=110).pack(side="left")
-
-        aud_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        aud_row.pack(fill="x", padx=16, pady=(4, 6))
-        ctk.CTkLabel(aud_row, text="Timpa Audio:", width=90, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
-        cb_aud = ctk.CTkComboBox(aud_row, values=["(Sesuai preset / bawaan)"] + list(self.files),
-                                 width=360, fg_color=C["panel2"], state="readonly")
-        cb_aud.set("(Sesuai preset / bawaan)")
-        cb_aud.pack(side="left", padx=4)
-
-        btns = ctk.CTkFrame(dlg, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=(10, 12))
-
-        def on_apply():
-            pname = cb_preset.get()
-            if pname not in self._all_presets():
-                return messagebox.showwarning("Preset", "Pilih atau buat preset dulu.", parent=dlg)
-            hari = DAYS[self.sel_day]
-            if not messagebox.askyesno("Terapkan Preset",
-                                       f"Terapkan preset '{pname}' ke hari {hari}?\nJadwal lama pada hari {hari} akan diganti.",
-                                       parent=dlg):
-                return
-            if self.apply_preset(pname, [self.sel_day], cb_aud.get(), replace=True):
-                dlg.destroy()
-
-        self.mkbtn(btns, "Tutup", dlg.destroy, C["red"], width=86).pack(side="right", padx=(6, 0))
-        self.mkbtn(btns, f"Terapkan ke {DAYS[self.sel_day]}", on_apply, C["green"], width=150).pack(side="right")
-
     def apply_day_to_all(self):
         src = [dict(x) for x in self.data["items"][self.sel_day]]
         day_name = DAYS[self.sel_day]
@@ -987,8 +822,167 @@ class App(ctk.CTk):
             self.refresh_table()
             messagebox.showerror("Gagal menerapkan", str(e))
 
+    # ---------- preset ----------
+    def _snapshot_preset(self):
+        return {
+            "items": [[dict(x) for x in day] for day in self.data["items"]],
+            "enabled": list(self.data["enabled"]),
+            "sounds": dict(self.data.get("sounds", default_sounds())),
+            "saved": datetime.datetime.now().strftime("%d-%m-%Y %H:%M"),
+        }
+
+    def save_preset(self, name):
+        """Simpan jadwal, hari aktif, dan suara tombol saat ini sebagai preset `name`."""
+        name = " ".join(str(name).split())[:PRESET_NAME_MAX]
+        presets = self.data.setdefault("presets", {})
+        prev = dict(presets)
+        presets[name] = self._snapshot_preset()
+        if not self.save():
+            presets.clear()
+            presets.update(prev)
+            return None
+        return name
+
+    def apply_preset(self, name):
+        """Ganti jadwal, hari aktif, dan suara tombol aktif dengan isi preset `name`."""
+        p = self.data.get("presets", {}).get(name)
+        if not p:
+            return False
+        prev = (self.data["items"], self.data["enabled"], self.data["sounds"])
+        self.data["items"] = [[dict(x) for x in day] for day in p["items"]]
+        self.data["enabled"] = list(p["enabled"])
+        self.data["sounds"] = dict(p["sounds"])
+        if not self.save():
+            self.data["items"], self.data["enabled"], self.data["sounds"] = prev
+            return False
+        self.sel_idx = None
+        self.refresh_days()
+        self.refresh_table()
+        self.clear_form()
+        return True
+
+    def delete_preset(self, name):
+        presets = self.data.get("presets", {})
+        if name not in presets:
+            return False
+        removed = presets.pop(name)
+        if not self.save():
+            presets[name] = removed
+            return False
+        return True
+
+    def open_preset_dialog(self):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Preset Jadwal")
+        dlg.geometry("540x500")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=C["bg"])
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(dlg, text="Simpan jadwal saat ini sebagai preset",
+                     font=("Segoe UI", 12, "bold"), text_color=C["text"]).pack(
+            anchor="w", padx=16, pady=(16, 2))
+        ctk.CTkLabel(dlg, text="Isi preset: jadwal Senin–Minggu, saklar hari aktif, dan suara tombol.",
+                     font=("Segoe UI", 10), text_color=C["mute"]).pack(anchor="w", padx=16)
+        save_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        save_row.pack(fill="x", padx=16, pady=(8, 0))
+        e_name = ctk.CTkEntry(save_row, placeholder_text="Nama preset, mis. Jadwal Ujian",
+                              fg_color=C["panel2"], corner_radius=6, height=34)
+        e_name.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(side="bottom", fill="x", padx=16, pady=14)
+
+        ctk.CTkLabel(dlg, text="Preset tersimpan", font=("Segoe UI", 12, "bold"),
+                     text_color=C["text"]).pack(anchor="w", padx=16, pady=(16, 4))
+        wrap = ctk.CTkFrame(dlg, fg_color=C["panel"], corner_radius=10)
+        wrap.pack(fill="both", expand=True, padx=16)
+        wrap.grid_columnconfigure(0, weight=1)
+        wrap.grid_rowconfigure(0, weight=1)
+        ttk.Style().configure("Preset.Treeview", rowheight=30)
+        tv = ttk.Treeview(wrap, columns=("nama", "jml", "tgl"), show="headings",
+                          selectmode="browse", height=6, style="Preset.Treeview")
+        for c, txt, w in (("nama", "Nama", 230), ("jml", "Jumlah Bel", 90), ("tgl", "Disimpan", 130)):
+            tv.heading(c, text=txt, anchor="w")
+            tv.column(c, width=w, anchor="w")
+        tv.grid(row=0, column=0, sticky="nsew", padx=(10, 0), pady=10)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=tv.yview)
+        sb.grid(row=0, column=1, sticky="ns", padx=(0, 10), pady=10)
+        tv.configure(yscrollcommand=sb.set)
+
+        def selected():
+            sel = tv.selection()
+            return sel[0] if sel else None
+
+        def refresh():
+            tv.delete(*tv.get_children())
+            for name in sorted(self.data.get("presets", {}), key=str.lower):
+                p = self.data["presets"][name]
+                tv.insert("", "end", iid=name, values=(
+                    name, sum(len(d) for d in p["items"]), p.get("saved", "")))
+
+        def on_pick(_e=None):
+            name = selected()
+            if name:
+                e_name.delete(0, "end")
+                e_name.insert(0, name)
+
+        def do_save():
+            name = " ".join(e_name.get().split())[:PRESET_NAME_MAX]
+            if not name:
+                return messagebox.showwarning("Nama kosong", "Isi nama preset dulu.", parent=dlg)
+            if not any(self.data["items"]):
+                return messagebox.showinfo("Jadwal kosong",
+                                           "Semua hari masih kosong, belum ada yang bisa disimpan.",
+                                           parent=dlg)
+            if name in self.data.get("presets", {}) and not messagebox.askyesno(
+                    "Timpa preset", f"Preset \"{name}\" sudah ada. Timpa dengan jadwal saat ini?",
+                    parent=dlg):
+                return
+            if self.save_preset(name):
+                refresh()
+                if tv.exists(name):
+                    tv.selection_set(name)
+
+        def do_apply(_e=None):
+            name = selected()
+            if not name:
+                return messagebox.showinfo("Terapkan preset", "Pilih preset dari daftar dulu.", parent=dlg)
+            if not messagebox.askyesno(
+                    "Terapkan preset",
+                    f"Terapkan preset \"{name}\"?\n\nJadwal, saklar hari aktif, dan suara tombol "
+                    "saat ini akan diganti. Simpan dulu sebagai preset jika ingin dipertahankan.",
+                    parent=dlg):
+                return
+            if self.apply_preset(name):
+                dlg.destroy()
+                messagebox.showinfo("Terapkan preset", f"Preset \"{name}\" sudah diterapkan.")
+
+        def do_delete():
+            name = selected()
+            if not name:
+                return messagebox.showinfo("Hapus preset", "Pilih preset dari daftar dulu.", parent=dlg)
+            if messagebox.askyesno("Hapus preset", f"Hapus preset \"{name}\"?", parent=dlg):
+                if self.delete_preset(name):
+                    refresh()
+                    e_name.delete(0, "end")
+
+        self.mkbtn(save_row, "💾 Simpan Preset", do_save, C["green"], solid=True,
+                   height=34, width=140).pack(side="left")
+        tv.bind("<<TreeviewSelect>>", on_pick)
+        tv.bind("<Double-1>", do_apply)
+
+        self.mkbtn(btns, "▶ Terapkan Preset", do_apply, C["cyan"], solid=True,
+                   height=36, width=150).pack(side="left")
+        self.mkbtn(btns, "Tutup", dlg.destroy, C["mute"], solid=True,
+                   height=36, width=90).pack(side="right")
+        self.mkbtn(btns, "🗑 Hapus", do_delete, C["red"], solid=True,
+                   height=36, width=90).pack(side="right", padx=(0, 8))
+        refresh()
+
     def reset_data(self):
-        if not messagebox.askyesno("Reset Data", "Kosongkan semua jadwal dan hapus data.json?"):
+        if not messagebox.askyesno("Reset Data", "Kosongkan semua jadwal dan hapus data.json?\nSemua preset yang tersimpan juga ikut terhapus."):
             return
         try:
             if DATA_FILE.exists():
@@ -1024,10 +1018,10 @@ class App(ctk.CTk):
                     self.files[f] = os.path.join(folder, f)
         self.folder_lbl.configure(
             text=(" " + os.path.basename(folder) + " (%d)" % len(self.files)) if folder else " (belum dipilih)")
-        self.e_audio.configure(values=["(Bunyi bawaan)"] + list(self.files))
+        self.e_audio.configure(values=["Bel.mp3"] + list(self.files))
 
     def find_file(self, name, allow_partial=False):
-        if not name or name == "(Bunyi bawaan)":
+        if not name or name == "Bel.mp3":
             return None
         if name in self.files:
             return self.files[name]
@@ -1183,15 +1177,21 @@ class App(ctk.CTk):
 
     def play_instant(self, kind):
         custom = self.data.get("sounds", {}).get(kind, "")
-        if custom:
-            self.play(custom, repeat=1, allow_partial=False, fallback_wav=BELL_WAV)
+        if kind == "Istirahat":
+            fallback = BREAK_WAV
+        elif kind == "MBG":
+            fallback = RETURN_WAV
         else:
-            self.play(kind, repeat=1, allow_partial=True, fallback_wav=BELL_WAV)
+            fallback = BELL_WAV
+        if custom:
+            self.play(custom, repeat=1, allow_partial=False, fallback_wav=fallback)
+        else:
+            self.play(kind, repeat=1, allow_partial=True, fallback_wav=fallback)
 
     def test_play(self):
         a = self.e_audio.get()
         r = self._get_repeat()
-        self.play("" if a == "(Bunyi bawaan)" else a, repeat=r, allow_partial=False, fallback_wav=BELL_WAV)
+        self.play("" if a == "Bel.mp3" else a, repeat=r, allow_partial=False, fallback_wav=BELL_WAV)
 
     def toggle_darurat(self):
         if self.darurat_active and self._is_playback_active():
@@ -1222,17 +1222,17 @@ class App(ctk.CTk):
         dlg.transient(self)
         dlg.grab_set()
         combos = {}
-        base_vals = ["(Bunyi bawaan)"] + list(self.files)
+        base_vals = ["Bel.mp3"] + list(self.files)
         for idx, k in enumerate(SOUND_KEYS):
             row = ctk.CTkFrame(dlg, fg_color="transparent")
             row.pack(fill="x", padx=16, pady=(10 if idx == 0 else 6, 0))
-            ctk.CTkLabel(row, text=k, width=85, anchor="w", font=("Segoe UI", 12, "bold")).pack(side="left")
+            ctk.CTkLabel(row, text=k, width=85, anchor="w", font=("Segoe UI", 12, "bold"), text_color=C["text"]).pack(side="left")
             saved = self.data.get("sounds", {}).get(k, "")
             vals = list(base_vals)
             if saved and saved not in vals:
                 vals.append(saved)
-            cb = ctk.CTkComboBox(row, values=vals, width=290, fg_color=C["panel2"], state="readonly")
-            cb.set(saved or "(Bunyi bawaan)")
+            cb = ctk.CTkComboBox(row, values=vals, width=290, fg_color=C["panel2"], state="readonly", corner_radius=8)
+            cb.set(saved or "Bel.mp3")
             cb.pack(side="left", padx=(4, 6))
             combos[k] = cb
 
@@ -1249,25 +1249,25 @@ class App(ctk.CTk):
 
             def test(key=k, c=cb):
                 v = c.get()
-                self.play("" if v == "(Bunyi bawaan)" else v, repeat=1, allow_partial=False,
+                self.play("" if v == "Bel.mp3" else v, repeat=1, allow_partial=False,
                           fallback_wav=SIREN_WAV if key == "Darurat" else BELL_WAV)
 
-            self.mkbtn(row, "...", pick, C["mute"], height=28, width=38).pack(side="left", padx=(0, 6))
-            self.mkbtn(row, "Uji", test, C["cyan"], height=28, width=54).pack(side="left")
+            self.mkbtn(row, "...", pick, C["mute"], solid=True, height=32, width=38).pack(side="left", padx=(0, 6))
+            self.mkbtn(row, "Uji", test, C["cyan"], solid=True, height=32, width=54).pack(side="left")
 
         btns = ctk.CTkFrame(dlg, fg_color="transparent")
         btns.pack(fill="x", padx=16, pady=18)
 
         def save_sounds():
             self.data["sounds"] = {
-                k: ("" if cb.get() == "(Bunyi bawaan)" else cb.get())
+                k: ("" if cb.get() == "Bel.mp3" else cb.get())
                 for k, cb in combos.items()
             }
             if self.save():
                 dlg.destroy()
 
-        self.mkbtn(btns, "Simpan", save_sounds, C["green"], width=100).pack(side="right", padx=(6, 0))
-        self.mkbtn(btns, "Batal", dlg.destroy, C["red"], width=100).pack(side="right")
+        self.mkbtn(btns, "Simpan", save_sounds, C["green"], solid=True, width=100, height=36).pack(side="right", padx=(6, 0))
+        self.mkbtn(btns, "Batal", dlg.destroy, C["red"], solid=True, width=100, height=36).pack(side="right")
 
     # ---------- system ----------
     def _sync_autostart(self, on):
@@ -1324,6 +1324,8 @@ class App(ctk.CTk):
             return messagebox.showerror("Import gagal", "File jadwal tidak valid.")
         prev_data = self.data
         norm["version"] = DATA_VERSION
+        if "presets" not in d:
+            norm["presets"] = prev_data.get("presets", {})
         self.data = norm
         if not self.save():
             self.data = prev_data
@@ -1359,8 +1361,6 @@ class App(ctk.CTk):
             if not HAS_AUDIO:
                 self._recover_audio()
             now = datetime.datetime.now()
-            self.clock.configure(text=now.strftime("%H:%M:%S"))
-            self.dayname.configure(text=DAYS[now.weekday()].upper())
             today_date = now.date()
             if today_date != self.played_date:
                 self.played_date = today_date
@@ -1375,7 +1375,14 @@ class App(ctk.CTk):
                     key = (it.get("t"), it.get("n"))
                     if it.get("t") == hm and key not in self.played_today:
                         if wd != self.sel_day or self.is_in_table(idx, it):
-                            self.play(it.get("a", ""), it.get("r", 1), allow_partial=False, fallback_wav=BELL_WAV, queue=True)
+                            note = it.get("n", "").lower()
+                            if "istirahat" in note:
+                                fallback = BREAK_WAV
+                            elif "mbg" in note:
+                                fallback = RETURN_WAV
+                            else:
+                                fallback = BELL_WAV
+                            self.play(it.get("a", ""), it.get("r", 1), allow_partial=False, fallback_wav=fallback, queue=True)
                             self.played_today.add(key)
         except Exception as e:
             self._log_tick_error(e)
